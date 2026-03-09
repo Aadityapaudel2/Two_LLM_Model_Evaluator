@@ -1,6 +1,6 @@
 # Two-Model Dialogue Evaluator
 
-Standalone local GUI for side-by-side model comparison and controlled dialogue loops.
+Standalone local GUI for side-by-side model comparison and controlled dialogue loops. Pretty cool huh?
 
 ## Branch
 
