@@ -1,0 +1,10 @@
+{
+  "name_a": "Solver",
+  "name_b": "Verifier",
+  "model_a_path": "",
+  "model_b_path": "",
+  "profile_a_path": "",
+  "profile_b_path": "",
+  "turn_limit": 12,
+  "tools_enabled": false
+}

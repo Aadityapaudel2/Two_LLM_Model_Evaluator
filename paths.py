@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,20 @@ SESSION_STATE_DEFAULTS: dict[str, object] = {
     "turn_limit": 12,
     "tools_enabled": False,
 }
+
+
+def get_default_model_dir() -> Path:
+    for env_name in ("EVALUATOR_MODEL_DIR", "ATHENA_MODEL_DIR"):
+        override = str(os.getenv(env_name) or "").strip()
+        if override:
+            return Path(override).expanduser().resolve()
+    return (Path.home() / "models" / "Qwen3.5-4B").resolve()
+
+
+def get_default_profile_path(side: str) -> Path:
+    ensure_app_layout()
+    filename = "qwen35_4b_solver.json" if side == "left" else "qwen35_4b_verifier.json"
+    return (MODEL_PROFILES_DIR / filename).resolve()
 
 DEFAULT_MODEL_PROFILES: dict[str, dict[str, Any]] = {
     "qwen35_4b_solver.json": {
@@ -184,6 +199,14 @@ def load_session_state() -> dict[str, Any]:
     data["tools_enabled"] = bool(data.get("tools_enabled", SESSION_STATE_DEFAULTS["tools_enabled"]))
     for key in ("name_a", "name_b", "model_a_path", "model_b_path", "profile_a_path", "profile_b_path"):
         data[key] = str(data.get(key, SESSION_STATE_DEFAULTS.get(key, ""))).strip()
+    if not data["model_a_path"]:
+        data["model_a_path"] = str(get_default_model_dir())
+    if not data["model_b_path"]:
+        data["model_b_path"] = data["model_a_path"]
+    if not data["profile_a_path"]:
+        data["profile_a_path"] = str(get_default_profile_path("left"))
+    if not data["profile_b_path"]:
+        data["profile_b_path"] = str(get_default_profile_path("right"))
     return data
 
 

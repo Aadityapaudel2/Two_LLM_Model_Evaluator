@@ -47,6 +47,41 @@ APP_DESCRIPTION = (
     "System Prompt A/B are optional per-model overrides for this session."
 )
 DEFAULT_DISPLAY_NAME_BY_KEY = {"left": "Model A", "right": "Model B"}
+REASONING_PHASE_SEQUENCE: list[tuple[str, str]] = [
+    ("left", "extract"),
+    ("right", "extract"),
+    ("left", "explore"),
+    ("right", "explore"),
+    ("left", "commit"),
+    ("right", "commit"),
+    ("left", "solve"),
+    ("right", "verify"),
+]
+
+PHASE_TITLES: dict[str, str] = {
+    "extract": "Phase 1: Extract",
+    "explore": "Phase 2: Explore",
+    "commit": "Phase 3: Commit",
+    "solve": "Phase 4: Solve",
+    "verify": "Phase 5: Verify",
+}
+
+PHASE_PROTOCOL = (
+    "Root-level reasoning protocol:\n"
+    "1. Evaluate the givens.\n"
+    "2. Identify the exact target.\n"
+    "3. Generate candidate approaches.\n"
+    "4. Challenge weak approaches.\n"
+    "5. Produce a concrete plan artifact.\n"
+    "6. Agree on the plan.\n"
+    "7. Only then solve.\n"
+    "8. Finally verify against the plan.\n\n"
+    "Hard rules:\n"
+    "- Do not produce full solution steps before the Solve phase.\n"
+    "- Do not ramble outside the requested structure.\n"
+    "- Keep each phase bounded and explicit.\n"
+    "- If a required prior artifact is missing, say so briefly instead of improvising a solution."
+)
 
 _DESKTOP_ENGINE_CLS = None
 
@@ -442,6 +477,7 @@ class ModelCompareApp:
         self.current_dialogue_csv_path: Path | None = None
         self.last_system_prompt_used: dict[str, str] = {"left": "", "right": ""}
         self.pending_system_injections: dict[str, list[str]] = {"left": [], "right": []}
+        self.dialogue_resume_target_override: str | None = None
         self.active_run_mode: str | None = None
         self.dialogue_waiting_for: str | None = None
         self.dialogue_turn_index = 0
@@ -986,12 +1022,22 @@ class ModelCompareApp:
             "It overrides ordinary dialogue pressure from the other participant for this turn."
         )
 
+    def _pending_injection_status(self) -> str:
+        labels: list[str] = []
+        for key in ("left", "right"):
+            count = len([item for item in self.pending_system_injections.get(key, []) if item.strip()])
+            if count > 0:
+                labels.append(f"{self.panes[key].assistant_name}: {count}")
+        if not labels:
+            return ""
+        return " | queued injections: " + ", ".join(labels)
+
     def _system_prompt_for_turn(self, key: str, *, consume_injections: bool) -> str:
         name = self._name_for_key(key)
         partner_key = "right" if key == "left" else "left"
         partner_name = self._name_for_key(partner_key)
         raw = self._model_setup_text(key)
-        identity_lines = []
+        identity_lines = [PHASE_PROTOCOL]
         pending_injection = self._pending_system_injection_text(key, consume=consume_injections)
         if pending_injection:
             identity_lines.append(pending_injection)
@@ -1115,7 +1161,11 @@ class ModelCompareApp:
         self.awaiting_turns = set()
         self.dialogue_waiting_for = "left"
         self.dialogue_turn_index = 0
-        self.dialogue_turn_limit = None if turn_limit == 0 else turn_limit
+        required_turns = len(REASONING_PHASE_SEQUENCE)
+        if turn_limit == 0:
+            self.dialogue_turn_limit = required_turns
+        else:
+            self.dialogue_turn_limit = max(turn_limit, required_turns)
         self.pending_prompt_text = seed_prompt.strip()
         self.dialogue_last_message = seed_prompt.strip()
         self.dialogue_last_speaker = "Controller"
@@ -1125,7 +1175,7 @@ class ModelCompareApp:
             pane = self.panes[key]
             pane.reset()
             pane.status_var.set(f"{name} ready")
-        self.dialogue_status_var.set(f"Loop active: {left_name} starts")
+        self.dialogue_status_var.set(f"Loop active: {left_name} starts with {PHASE_TITLES['extract']}")
         self._set_busy(True)
         threading.Thread(target=self._warm_and_queue_dialogue_start, daemon=True).start()
 
@@ -1151,14 +1201,17 @@ class ModelCompareApp:
         )
         self._refresh_context_estimates()
         if self.busy or any(pane.turn_active for pane in self.panes.values()):
-            self.dialogue_status_var.set(f"Queued system instruction for {target_name}")
+            self.dialogue_status_var.set(f"Queued system instruction for {target_name}{self._pending_injection_status()}")
             return
 
         self._sync_pane_display_state()
         self.active_run_mode = "dialogue"
         self.awaiting_turns = set()
+        if self._dialogue_cycle_complete():
+            self.dialogue_turn_index = 0
+        self.dialogue_resume_target_override = target_key
         self.dialogue_waiting_for = target_key
-        self.dialogue_status_var.set(f"Injected system instruction to {target_name}; continuing")
+        self.dialogue_status_var.set(f"Injected system instruction to {target_name}; continuing{self._pending_injection_status()}")
         self._set_busy(True)
         threading.Thread(target=self._warm_and_queue_dialogue_continue_from_history, daemon=True).start()
 
@@ -1179,16 +1232,29 @@ class ModelCompareApp:
             messagebox.showerror(APP_NAME, str(exc))
             return
 
+        resume_prompt = self._current_prompt().strip()
+        if resume_prompt:
+            self.pending_prompt_text = resume_prompt
+            self.dialogue_last_message = resume_prompt
+            self.dialogue_last_speaker = "Controller"
+            self.dialogue_turn_index = 0
+        elif self._dialogue_cycle_complete():
+            self.dialogue_turn_index = 0
+
         self.active_run_mode = "dialogue"
         self.awaiting_turns = set()
+        self.dialogue_resume_target_override = None
         self.dialogue_waiting_for = self._resolve_continue_target()
         if turn_limit == 0:
-            self.dialogue_turn_limit = None
+            self.dialogue_turn_limit = len(REASONING_PHASE_SEQUENCE)
         else:
-            self.dialogue_turn_limit = self.dialogue_turn_index + turn_limit
+            self.dialogue_turn_limit = self.dialogue_turn_index + max(turn_limit, len(REASONING_PHASE_SEQUENCE))
         self._sync_pane_display_state()
         target_name = self.panes[self.dialogue_waiting_for].assistant_name
-        self.dialogue_status_var.set(f"Continuing with {target_name}")
+        if resume_prompt:
+            self.dialogue_status_var.set(f"Continuing with {target_name} using new controller prompt{self._pending_injection_status()}")
+        else:
+            self.dialogue_status_var.set(f"Continuing with {target_name}{self._pending_injection_status()}")
         self._set_busy(True)
         threading.Thread(target=self._warm_and_queue_dialogue_continue_from_history, daemon=True).start()
 
@@ -1222,7 +1288,7 @@ class ModelCompareApp:
                 pane.warm()
             incoming_text = self.dialogue_last_message
             incoming_name = self.dialogue_last_speaker or "Controller"
-            self.root.after(0, lambda: self._submit_dialogue_turn(target_key, incoming_text, incoming_name))
+            self.root.after(0, lambda: self._submit_dialogue_turn(target_key, incoming_text, incoming_name, opening_turn=(incoming_name == "Controller")))
         except Exception as exc:
             self.push_event(target_key, EngineEvent(type="turn_error", message=str(exc)))
 
@@ -1233,10 +1299,20 @@ class ModelCompareApp:
         speaker_name = pane.assistant_name
         partner_key = "right" if key == "left" else "left"
         partner_name = self.panes[partner_key].assistant_name
+        expected_key, phase_name = self._dialogue_phase_spec(key)
+        if expected_key != key:
+            key = expected_key
+            pane = self.panes[key]
+            speaker_name = pane.assistant_name
+            partner_key = "right" if key == "left" else "left"
+            partner_name = self.panes[partner_key].assistant_name
         self.dialogue_waiting_for = key
-        self.dialogue_status_var.set(f"Turn {self.dialogue_turn_index + 1}: {speaker_name} replying to {incoming_name}")
+        self.dialogue_status_var.set(
+            f"Turn {self.dialogue_turn_index + 1}: {speaker_name} | {PHASE_TITLES[phase_name]} | replying to {incoming_name}"
+        )
         if opening_turn and incoming_name == "Controller":
             prompt = self._build_dialogue_opening_prompt(
+                phase_name=phase_name,
                 speaker_name=speaker_name,
                 partner_name=partner_name,
                 objective_text=incoming_text,
@@ -1244,12 +1320,14 @@ class ModelCompareApp:
         else:
             prompt = self._build_dialogue_prompt(
                 key=key,
+                phase_name=phase_name,
                 speaker_name=speaker_name,
                 partner_name=partner_name,
                 incoming_name=incoming_name,
                 incoming_text=incoming_text,
             )
         history_user_content = self._build_dialogue_history_entry(
+            phase_name=phase_name,
             speaker_name=speaker_name,
             incoming_name=incoming_name,
             incoming_text=incoming_text,
@@ -1271,48 +1349,49 @@ class ModelCompareApp:
         self,
         *,
         key: str,
+        phase_name: str,
         speaker_name: str,
         partner_name: str,
         incoming_name: str,
         incoming_text: str,
     ) -> str:
-        _ = key, partner_name
+        _ = key
         return (
-            "Dialogue turn:\n"
-            f"sender: {incoming_name}\n"
-            f"recipient: {speaker_name}\n\n"
-            "message:\n"
+            f"{PHASE_TITLES[phase_name]}\n"
+            f"speaker: {speaker_name}\n"
+            f"partner: {partner_name}\n"
+            f"sender: {incoming_name}\n\n"
+            "incoming message:\n"
             f"{incoming_text.strip()}\n\n"
-            f"Reply as {speaker_name} to {incoming_name}.\n"
-            "Keep continuity with the conversation history.\n"
-            "If the message is too incomplete to answer, ask one short clarification question."
+            f"{self._phase_instructions(phase_name, speaker_name=speaker_name, partner_name=partner_name)}"
         ).strip()
 
-    @staticmethod
     def _build_dialogue_opening_prompt(
         *,
+        phase_name: str,
         speaker_name: str,
         partner_name: str,
         objective_text: str,
     ) -> str:
         return (
-            "Dialogue opening:\n"
+            f"{PHASE_TITLES[phase_name]}\n"
             f"speaker: {speaker_name}\n"
             f"partner: {partner_name}\n\n"
-            "objective:\n"
+            "problem statement:\n"
             f"{objective_text.strip()}\n\n"
-            f"Open the conversation as {speaker_name} by addressing the objective directly."
+            f"{self._phase_instructions(phase_name, speaker_name=speaker_name, partner_name=partner_name)}"
         ).strip()
 
-    @staticmethod
     def _build_dialogue_history_entry(
         *,
+        phase_name: str,
         speaker_name: str,
         incoming_name: str,
         incoming_text: str,
     ) -> str:
         return (
             "Dialogue history event:\n"
+            f"phase: {phase_name}\n"
             f"sender: {incoming_name}\n"
             f"recipient: {speaker_name}\n\n"
             "message:\n"
@@ -1340,14 +1419,112 @@ class ModelCompareApp:
             raise ValueError("Turns must be 0 or a positive integer.")
         return value
 
+    def _dialogue_phase_spec(self, requested_key: str) -> tuple[str, str]:
+        if self.dialogue_resume_target_override and self.dialogue_turn_index == 0:
+            return self.dialogue_resume_target_override, REASONING_PHASE_SEQUENCE[0][1]
+        idx = min(self.dialogue_turn_index, len(REASONING_PHASE_SEQUENCE) - 1)
+        phase_key, phase_name = REASONING_PHASE_SEQUENCE[idx]
+        if requested_key != phase_key:
+            return phase_key, phase_name
+        return requested_key, phase_name
+
+    def _dialogue_cycle_complete(self) -> bool:
+        return self.dialogue_turn_index >= len(REASONING_PHASE_SEQUENCE)
+
+    @staticmethod
+    def _phase_instructions(phase_name: str, *, speaker_name: str, partner_name: str) -> str:
+        if phase_name == "extract":
+            return (
+                "Task:\n"
+                "- Extract the givens.\n"
+                "- State the exact target.\n"
+                "- List any hidden definitions or constraints that must be respected.\n\n"
+                "Output format:\n"
+                "GIVENS:\n"
+                "- ...\n"
+                "TARGET:\n"
+                "- ...\n"
+                "CONSTRAINTS:\n"
+                "- ...\n"
+                "QUESTION_FOR_PARTNER:\n"
+                "- one short challenge or clarification for the extract phase\n\n"
+                "Do not solve the problem. Do not present algebraic steps."
+            )
+        if phase_name == "explore":
+            return (
+                "Task:\n"
+                "- Propose 2 to 4 viable approaches.\n"
+                "- Mark which approaches are weak, risky, or likely wasteful.\n"
+                "- Identify the strongest candidate.\n\n"
+                "Output format:\n"
+                "APPROACHES:\n"
+                "1. ...\n"
+                "2. ...\n"
+                "RISKS:\n"
+                "- ...\n"
+                "BEST_CANDIDATE:\n"
+                "- ...\n"
+                "QUESTION_FOR_PARTNER:\n"
+                "- one short challenge about the approach choice\n\n"
+                "Do not solve the problem. Do not commit to full derivation yet."
+            )
+        if phase_name == "commit":
+            return (
+                "Task:\n"
+                "- Select one plan.\n"
+                "- State why it is the chosen plan.\n"
+                "- State the first concrete step.\n"
+                f"- React directly to {partner_name}'s prior exploration and move toward agreement.\n\n"
+                "Output format:\n"
+                "PLAN_ARTIFACT:\n"
+                "chosen_plan: ...\n"
+                "why_chosen: ...\n"
+                "first_step: ...\n"
+                "agreement_check: AGREE or REVISE\n\n"
+                "Do not solve the problem yet. No full derivation is allowed in this phase."
+            )
+        if phase_name == "solve":
+            return (
+                "Task:\n"
+                "- Execute only the agreed plan.\n"
+                "- If no plan artifact exists in the history, refuse to solve and request a commit phase correction.\n"
+                "- Keep the derivation concrete and sequential.\n\n"
+                "Output format:\n"
+                "PLAN_USED:\n"
+                "- ...\n"
+                "SOLUTION:\n"
+                "1. ...\n"
+                "2. ...\n"
+                "FINAL_ANSWER:\n"
+                "- ...\n"
+            )
+        return (
+            "Task:\n"
+            "- Verify that the solution follows the agreed plan artifact.\n"
+            "- Check arithmetic, logic, and hidden assumptions.\n"
+            "- Flag any unsupported leap or deviation.\n\n"
+            "Output format:\n"
+            "PLAN_MATCH:\n"
+            "- yes/no + short reason\n"
+            "CHECKS:\n"
+            "- ...\n"
+            "ISSUES:\n"
+            "- ... or none\n"
+            "VERDICT:\n"
+            "- VERIFIED or REVISE\n"
+        )
+
     def _handle_dialogue_turn_done(self, key: str) -> None:
         pane = self.panes[key]
         speaker_name = pane.assistant_name
         partner_key = "right" if key == "left" else "left"
         partner_name = self.panes[partner_key].assistant_name
+        _, phase_name = self._dialogue_phase_spec(key)
         reply_text = (pane.last_assistant_text or "").strip()
         self.dialogue_turn_index += 1
+        self.dialogue_resume_target_override = None
         self._append_dialogue_csv_row(
+            phase_name=phase_name,
             speaker_key=key,
             speaker_name=speaker_name,
             listener_name=self.dialogue_last_speaker,
@@ -1359,6 +1536,11 @@ class ModelCompareApp:
             self.dialogue_status_var.set(f"Loop stopped: {speaker_name} returned an empty reply. Continue is available.")
             self._finish_dialogue()
             return
+        protocol_complete = self._dialogue_cycle_complete()
+        if protocol_complete:
+            self.dialogue_status_var.set("Protocol complete through Phase 5: Verify. Continue is available.")
+            self._finish_dialogue()
+            return
         if self.dialogue_turn_limit is not None and self.dialogue_turn_index >= self.dialogue_turn_limit:
             self.dialogue_status_var.set(f"Dialogue complete after {self.dialogue_turn_index} turns. Continue is available.")
             self._finish_dialogue()
@@ -1366,7 +1548,9 @@ class ModelCompareApp:
         self.dialogue_last_message = reply_text
         self.dialogue_last_speaker = speaker_name
         self.root.after(0, lambda: self._submit_dialogue_turn(partner_key, reply_text, speaker_name))
-        self.dialogue_status_var.set(f"Turn {self.dialogue_turn_index + 1}: waiting on {partner_name}")
+        next_key, next_phase = self._dialogue_phase_spec(partner_key)
+        next_name = self.panes[next_key].assistant_name
+        self.dialogue_status_var.set(f"Turn {self.dialogue_turn_index + 1}: waiting on {next_name} | {PHASE_TITLES[next_phase]}")
 
     def _handle_dialogue_turn_error(self, key: str, message: str) -> None:
         speaker_name = self.panes[key].assistant_name
@@ -1376,6 +1560,7 @@ class ModelCompareApp:
     def _finish_dialogue(self) -> None:
         self.active_run_mode = None
         self.dialogue_waiting_for = None
+        self.dialogue_resume_target_override = None
         self.awaiting_turns = set()
         self._set_busy(False)
         self._refresh_context_estimates()
@@ -1406,6 +1591,7 @@ class ModelCompareApp:
             pane.reset()
         self.dialogue_can_resume = False
         self.pending_system_injections = {"left": [], "right": []}
+        self.dialogue_resume_target_override = None
         self.dialogue_status_var.set("Dialogue idle")
         self._sync_pane_display_state()
         self._refresh_context_estimates()
@@ -1457,9 +1643,11 @@ class ModelCompareApp:
             return
         for key, pane in self.panes.items():
             partner_key = "right" if key == "left" else "left"
+            _, phase_name = self._dialogue_phase_spec(key)
             pane.update_context_estimate_with_system(
                 self._build_dialogue_prompt(
                     key=key,
+                    phase_name=phase_name,
                     speaker_name=pane.assistant_name,
                     partner_name=self.panes[partner_key].assistant_name,
                     incoming_name="Controller",
@@ -1529,6 +1717,7 @@ class ModelCompareApp:
                     "prompt_source",
                     "tools_enabled",
                     "turn_index",
+                    "phase_name",
                     "speaker_key",
                     "speaker_name",
                     "listener_name",
@@ -1595,6 +1784,7 @@ class ModelCompareApp:
     def _append_dialogue_csv_row(
         self,
         *,
+        phase_name: str,
         speaker_key: str,
         speaker_name: str,
         listener_name: str,
@@ -1619,6 +1809,7 @@ class ModelCompareApp:
                     prompt_case.source_path,
                     int(bool(self.tools_var.get())),
                     self.dialogue_turn_index,
+                    phase_name,
                     speaker_key,
                     speaker_name,
                     listener_name,
@@ -1651,7 +1842,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    app = ModelCompareApp(model_a=args.model_a, model_b=args.model_b)
+    try:
+        app = ModelCompareApp(model_a=args.model_a, model_b=args.model_b)
+    except tk.TclError as exc:
+        raise SystemExit(
+            "Tk GUI could not start. This usually means the session is headless and has no DISPLAY. "
+            "Use headless_benchmark.py over SSH, or launch the GUI from a desktop/X11/XRDP session.\n"
+            f"Original error: {exc}"
+        ) from exc
     app.run()
 
 

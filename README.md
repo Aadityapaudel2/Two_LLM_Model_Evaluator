@@ -2,12 +2,6 @@
 
 Standalone local GUI for side-by-side model comparison and controlled dialogue loops. Pretty cool huh?
 
-## Branch
-
-Recommended branch name:
-
-`feat/standalone-two-model-dialogue-evaluator`
-
 ## Setup
 
 Create a Python environment inside this app folder or point `run.ps1` at an existing interpreter.
@@ -26,6 +20,26 @@ python -m venv .venv
 Set-Location D:\AthenaPlayground\AthenaV5\apps\two_model_dialogue_evaluator
 .\run.ps1
 ```
+
+Linux GUI launch in the shared `aen` environment:
+
+```bash
+source /home/ubuntu/venvs/aen/bin/activate
+cd /path/to/Two_LLM_Model_Evaluator
+python app.py
+```
+
+Headless Linux benchmark:
+
+```bash
+/home/ubuntu/venvs/aen/bin/python /path/to/Two_LLM_Model_Evaluator/headless_benchmark.py
+```
+
+Portable Linux defaults:
+
+- `config/session_state.json` is local-only and may be regenerated from `config/session_state.example.json`.
+- If model paths are left blank, the app falls back to `EVALUATOR_MODEL_DIR`, then `ATHENA_MODEL_DIR`, then `~/models/Qwen3.5-4B`.
+- If profile paths are left blank, the app uses the bundled solver/verifier profiles under `config/model_profiles/`.
 
 ## Local State
 
