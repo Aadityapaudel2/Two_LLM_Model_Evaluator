@@ -288,7 +288,13 @@ def _max_context_tokens_from_config(cfg: Any) -> int:
 
 
 class LocalModelRuntime:
-    def __init__(self, *, model_dir: Optional[Path | str] = None, tools_enabled: Optional[bool] = None):
+    def __init__(
+        self,
+        *,
+        model_dir: Optional[Path | str] = None,
+        tools_enabled: Optional[bool] = None,
+        generation_overrides: Optional[dict[str, Any]] = None,
+    ):
         self.accelerator = Accelerator()
         self.device = self.accelerator.device
         if model_dir is None:
@@ -302,6 +308,8 @@ class LocalModelRuntime:
         self.system_prompt, self.system_prompt_path, self.system_prompt_format = _load_system_prompt()
         self.stop_event = threading.Event()
         self.gui_config = get_runtime_config()
+        if generation_overrides:
+            self.gui_config.update({key: value for key, value in generation_overrides.items() if value is not None})
         self.gui_config_path = get_runtime_config_path()
         self.temperature = float(self.gui_config["temperature"])
         self.max_new_tokens = int(self.gui_config["max_new_tokens"])

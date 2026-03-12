@@ -22,9 +22,11 @@ if str(BOOTSTRAP_ROOT) not in sys.path:
 from paths import (
     ensure_app_layout,
     get_logs_dir,
+    get_model_profiles_dir,
     get_runtime_config,
     get_system_prompt_path,
     load_session_state,
+    load_model_profile,
     load_system_prompt_text,
     save_session_state,
     save_system_prompt_text,
@@ -87,6 +89,7 @@ class ComparePane:
         self.session = None
         self.model_path: Path | None = None
         self.tools_enabled = False
+        self.generation_overrides: dict[str, float | int] = {}
         self.assistant_open = False
         self.turn_active = False
         self.widget: ScrolledText
@@ -140,23 +143,37 @@ class ComparePane:
         self.incoming_label = clean_label or "User prompt"
         self._refresh_identity_labels()
 
-    def ensure_session(self, *, model_path: Path, tools_enabled: bool) -> bool:
+    def ensure_session(
+        self,
+        *,
+        model_path: Path,
+        tools_enabled: bool,
+        generation_overrides: Optional[dict[str, float | int]] = None,
+    ) -> bool:
         resolved = model_path.expanduser().resolve()
+        normalized_overrides = dict(generation_overrides or {})
         needs_reset = (
             self.engine is None
             or self.session is None
             or self.model_path is None
             or resolved != self.model_path
             or tools_enabled != self.tools_enabled
+            or normalized_overrides != self.generation_overrides
         )
         if not needs_reset:
             return False
         engine_cls = _get_desktop_engine_cls()
-        self.engine = engine_cls(model_dir=resolved, tools_enabled=tools_enabled, load_model=True)
+        self.engine = engine_cls(
+            model_dir=resolved,
+            tools_enabled=tools_enabled,
+            load_model=True,
+            generation_overrides=normalized_overrides,
+        )
         self.session = self.engine.create_session()
         self.model_path = resolved
         self.selected_model_name = resolved.name
         self.tools_enabled = tools_enabled
+        self.generation_overrides = normalized_overrides
         self.assistant_open = False
         self.turn_active = False
         self.last_assistant_text = ""
@@ -407,11 +424,15 @@ class ModelCompareApp:
         self.dialogue_status_var = tk.StringVar(value="Dialogue idle")
         self.left_name_var = tk.StringVar(value=str(self.state.get("name_a") or ""))
         self.right_name_var = tk.StringVar(value=str(self.state.get("name_b") or ""))
+        self.profile_a_path_var = tk.StringVar(value=str(self.state.get("profile_a_path") or ""))
+        self.profile_b_path_var = tk.StringVar(value=str(self.state.get("profile_b_path") or ""))
         self.turn_limit_var = tk.StringVar(value=str(self.state.get("turn_limit") or 12))
         self.left_name_var.trace_add("write", lambda *_: self._on_name_changed())
         self.right_name_var.trace_add("write", lambda *_: self._on_name_changed())
         self.setup_a_status_var = tk.StringVar(value="")
         self.setup_b_status_var = tk.StringVar(value="")
+        self.side_generation_overrides: dict[str, dict[str, float | int]] = {"left": {}, "right": {}}
+        self.side_profile_names: dict[str, str] = {"left": "", "right": ""}
         self.busy = False
         self.event_queue: queue.Queue[tuple[str, EngineEvent]] = queue.Queue()
         self.awaiting_turns: set[str] = set()
@@ -447,6 +468,7 @@ class ModelCompareApp:
         self._build_styles()
         self._build_ui()
         self._load_system_prompt_boxes()
+        self._restore_profiles_from_state()
         self._sync_pane_display_state()
         self._set_busy(False)
         self._refresh_prompt_stats()
@@ -650,8 +672,19 @@ class ModelCompareApp:
             wrap=tk.WORD,
         )
         box.grid(row=0, column=0, sticky="ew")
+        ttk.Button(
+            holder,
+            text="Load Config",
+            command=lambda current_key=key: self._pick_profile(current_key),
+        ).grid(row=0, column=1, sticky="ne", padx=(10, 0))
         status_var = self.setup_a_status_var if key == "left" else self.setup_b_status_var
-        ttk.Label(holder, textvariable=status_var, style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(holder, textvariable=status_var, style="Muted.TLabel").grid(
+            row=1,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(4, 0),
+        )
         box.bind("<KeyRelease>", lambda event, current_key=key: self._on_system_prompt_edited(current_key))
         if key == "left":
             self.setup_a_box = box
@@ -670,7 +703,15 @@ class ModelCompareApp:
         path = get_system_prompt_path(key)
         name = self._name_for_key(key)
         active = name if name != DEFAULT_DISPLAY_NAME_BY_KEY[key] else "not set"
-        label = f"Saved locally: {path} | active name: {active}"
+        profile_name = self.side_profile_names.get(key, "").strip() or "manual"
+        generation = self.side_generation_overrides.get(key, {})
+        generation_bits: list[str] = []
+        if generation:
+            generation_bits.append(f"temp={generation.get('temperature', '')}")
+            generation_bits.append(f"max_new={generation.get('max_new_tokens', '')}")
+            generation_bits.append(f"top_p={generation.get('top_p', '')}")
+        generation_text = f" | {' '.join(bit for bit in generation_bits if not bit.endswith('='))}" if generation_bits else ""
+        label = f"Saved locally: {path} | active name: {active} | config: {profile_name}{generation_text}"
         if key == "left":
             self.setup_a_status_var.set(label)
         else:
@@ -683,6 +724,8 @@ class ModelCompareApp:
                 "name_b": self.right_name_var.get().strip(),
                 "model_a_path": self.model_a_var.get().strip(),
                 "model_b_path": self.model_b_var.get().strip(),
+                "profile_a_path": self.profile_a_path_var.get().strip(),
+                "profile_b_path": self.profile_b_path_var.get().strip(),
                 "turn_limit": self._safe_turn_limit_value(),
                 "tools_enabled": bool(self.tools_var.get()),
             }
@@ -695,8 +738,81 @@ class ModelCompareApp:
             return 12
 
     def _on_system_prompt_edited(self, key: str) -> None:
+        self.side_profile_names[key] = ""
+        self.side_generation_overrides[key] = {}
+        if key == "left":
+            self.profile_a_path_var.set("")
+        else:
+            self.profile_b_path_var.set("")
         save_system_prompt_text(key, self._model_setup_text(key))
+        self._save_session_state()
         self._update_system_prompt_status(key)
+        self._refresh_context_estimates()
+
+    def _profile_path_var(self, key: str) -> tk.StringVar:
+        return self.profile_a_path_var if key == "left" else self.profile_b_path_var
+
+    def _pick_profile(self, key: str) -> None:
+        initial_dir = get_model_profiles_dir()
+        selected = filedialog.askopenfilename(
+            title=f"Load config for {'Model A' if key == 'left' else 'Model B'}",
+            initialdir=str(initial_dir),
+            filetypes=[("JSON config", "*.json"), ("All files", "*.*")],
+        )
+        if not selected:
+            return
+        self._load_profile(Path(selected), key=key)
+
+    def _restore_profiles_from_state(self) -> None:
+        for key in ("left", "right"):
+            raw = self._profile_path_var(key).get().strip()
+            if not raw:
+                self._update_system_prompt_status(key)
+                continue
+            path = Path(raw)
+            if not path.exists():
+                self._profile_path_var(key).set("")
+                self._update_system_prompt_status(key)
+                continue
+            self._load_profile(path, key=key, persist=False)
+
+    def _load_profile(self, path: Path, *, key: str, persist: bool = True) -> None:
+        profile = load_model_profile(path)
+        self.side_profile_names[key] = profile["profile_name"]
+        self.side_generation_overrides[key] = dict(profile.get("generation") or {})
+        self._profile_path_var(key).set(str(path))
+
+        display_name = str(profile.get("display_name") or "").strip()
+        if display_name:
+            if key == "left":
+                self.left_name_var.set(display_name)
+            else:
+                self.right_name_var.set(display_name)
+
+        model_path = str(profile.get("model_path") or "").strip()
+        if model_path:
+            if key == "left":
+                self.model_a_var.set(model_path)
+            else:
+                self.model_b_var.set(model_path)
+
+        tools_enabled = profile.get("tools_enabled")
+        if isinstance(tools_enabled, bool):
+            self.tools_var.set(tools_enabled)
+
+        system_prompt = str(profile.get("system_prompt") or "").strip()
+        if key == "left":
+            self.setup_a_box.delete("1.0", tk.END)
+            self.setup_a_box.insert("1.0", system_prompt)
+        else:
+            self.setup_b_box.delete("1.0", tk.END)
+            self.setup_b_box.insert("1.0", system_prompt)
+        save_system_prompt_text(key, system_prompt)
+
+        if persist:
+            self._save_session_state()
+        self._update_system_prompt_status(key)
+        self._sync_pane_display_state()
         self._refresh_context_estimates()
 
     def _on_model_changed(self) -> None:
@@ -828,8 +944,16 @@ class ModelCompareApp:
     def _prepare_panes(self) -> tuple[Path, Path]:
         left_path, right_path = self._resolve_model_inputs()
         tools_enabled = bool(self.tools_var.get())
-        self.panes["left"].ensure_session(model_path=left_path, tools_enabled=tools_enabled)
-        self.panes["right"].ensure_session(model_path=right_path, tools_enabled=tools_enabled)
+        self.panes["left"].ensure_session(
+            model_path=left_path,
+            tools_enabled=tools_enabled,
+            generation_overrides=self.side_generation_overrides.get("left"),
+        )
+        self.panes["right"].ensure_session(
+            model_path=right_path,
+            tools_enabled=tools_enabled,
+            generation_overrides=self.side_generation_overrides.get("right"),
+        )
         return left_path, right_path
 
     def _text_box_value(self, widget: tk.Text) -> str:

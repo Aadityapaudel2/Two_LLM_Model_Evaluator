@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import sys
 from dataclasses import dataclass
@@ -16,6 +17,29 @@ from runtime.events import EngineEvent
 from runtime.engine import ChatTurnResult, LocalModelRuntime, RuntimeMessage
 
 EventListener = Callable[[EngineEvent], None]
+_WORKER_POOL: dict[tuple[str, bool, bool, str], "ChatWorker"] = {}
+
+
+def _normalize_generation_overrides(overrides: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not overrides:
+        return {}
+    normalized: dict[str, Any] = {}
+    for key in ("temperature", "max_new_tokens", "top_p", "top_k", "repetition_penalty"):
+        value = overrides.get(key)
+        if value is None:
+            continue
+        if key in {"temperature", "top_p", "repetition_penalty"}:
+            normalized[key] = float(value)
+        else:
+            normalized[key] = int(value)
+    return normalized
+
+
+def _generation_key(overrides: Optional[dict[str, Any]]) -> str:
+    normalized = _normalize_generation_overrides(overrides)
+    if not normalized:
+        return ""
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
 
 
 def _message_dict(message: RuntimeMessage) -> dict[str, str]:
@@ -46,12 +70,20 @@ class WorkerRunResult:
 
 
 class ChatWorker:
-    def __init__(self, *, model_dir: Optional[Path | str] = None, tools_enabled: bool = False, load_model: bool = True):
+    def __init__(
+        self,
+        *,
+        model_dir: Optional[Path | str] = None,
+        tools_enabled: bool = False,
+        load_model: bool = True,
+        generation_overrides: Optional[dict[str, Any]] = None,
+    ):
         if model_dir is None:
             raise ValueError("A model directory is required for the standalone evaluator.")
         self.model_dir = Path(model_dir).expanduser().resolve()
         self.tools_enabled = bool(tools_enabled)
         self.load_model = bool(load_model)
+        self.generation_overrides = _normalize_generation_overrides(generation_overrides)
         self._lock = threading.Lock()
         self._runtime: LocalModelRuntime | None = None
         self._model_load_error = ""
@@ -84,6 +116,7 @@ class ChatWorker:
     def runtime_snapshot(self) -> dict[str, Any]:
         if self._runtime is None:
             gui_config = get_runtime_config()
+            gui_config.update(self.generation_overrides)
             system_prompt_path = get_system_prompt_default_path()
             return {
                 "model_dir": str(self.model_dir),
@@ -168,7 +201,11 @@ class ChatWorker:
         if self._runtime is not None:
             return
         try:
-            self._runtime = LocalModelRuntime(model_dir=self.model_dir, tools_enabled=self.tools_enabled)
+            self._runtime = LocalModelRuntime(
+                model_dir=self.model_dir,
+                tools_enabled=self.tools_enabled,
+                generation_overrides=self.generation_overrides,
+            )
         except Exception as exc:
             self._model_load_error = str(exc)
             raise
@@ -305,8 +342,34 @@ class EngineSession:
 
 
 class DesktopEngine:
-    def __init__(self, *, model_dir: Optional[Path | str] = None, tools_enabled: bool = False, load_model: bool = True):
-        self._chat_worker = ChatWorker(model_dir=model_dir, tools_enabled=tools_enabled, load_model=load_model)
+    def __init__(
+        self,
+        *,
+        model_dir: Optional[Path | str] = None,
+        tools_enabled: bool = False,
+        load_model: bool = True,
+        generation_overrides: Optional[dict[str, Any]] = None,
+    ):
+        if model_dir is None:
+            raise ValueError("A model directory is required for the standalone evaluator.")
+        resolved_model_dir = Path(model_dir).expanduser().resolve()
+        normalized_overrides = _normalize_generation_overrides(generation_overrides)
+        worker_key = (
+            str(resolved_model_dir),
+            bool(tools_enabled),
+            bool(load_model),
+            _generation_key(normalized_overrides),
+        )
+        worker = _WORKER_POOL.get(worker_key)
+        if worker is None:
+            worker = ChatWorker(
+                model_dir=resolved_model_dir,
+                tools_enabled=tools_enabled,
+                load_model=load_model,
+                generation_overrides=normalized_overrides,
+            )
+            _WORKER_POOL[worker_key] = worker
+        self._chat_worker = worker
 
     def create_session(self) -> EngineSession:
         return EngineSession(self._chat_worker)

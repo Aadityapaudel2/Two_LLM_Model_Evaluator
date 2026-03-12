@@ -9,6 +9,7 @@ CONFIG_DIR = APP_DIR / "config"
 LOGS_DIR = APP_DIR / "logs"
 BUILD_DIR = APP_DIR / "build"
 DIST_DIR = APP_DIR / "dist"
+MODEL_PROFILES_DIR = CONFIG_DIR / "model_profiles"
 
 RUNTIME_CONFIG_PATH = CONFIG_DIR / "runtime.json"
 SESSION_STATE_PATH = CONFIG_DIR / "session_state.json"
@@ -34,8 +35,61 @@ SESSION_STATE_DEFAULTS: dict[str, object] = {
     "name_b": "",
     "model_a_path": "",
     "model_b_path": "",
+    "profile_a_path": "",
+    "profile_b_path": "",
     "turn_limit": 12,
     "tools_enabled": False,
+}
+
+DEFAULT_MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "qwen35_4b_solver.json": {
+        "profile_name": "Qwen 4B Solver",
+        "display_name": "Solver",
+        "description": "Direct mathematical solver profile for structured problem solving.",
+        "system_prompt": (
+            "You are a mathematical solver. Work directly toward the answer, keep reasoning coherent, "
+            "and use exact arithmetic or checking tools when precision matters."
+        ),
+        "generation": {
+            "temperature": 0.25,
+            "max_new_tokens": 2048,
+            "top_p": 0.9,
+            "top_k": 20,
+            "repetition_penalty": 1.02,
+        },
+    },
+    "qwen35_4b_verifier.json": {
+        "profile_name": "Qwen 4B Verifier",
+        "display_name": "Verifier",
+        "description": "Skeptical verifier profile that pressures for correctness and gap detection.",
+        "system_prompt": (
+            "You are a mathematical verifier. Examine claims for hidden assumptions, missing cases, "
+            "weak justification, and arithmetic error. Ask the shortest correction-focused question needed."
+        ),
+        "generation": {
+            "temperature": 0.15,
+            "max_new_tokens": 1024,
+            "top_p": 0.85,
+            "top_k": 20,
+            "repetition_penalty": 1.05,
+        },
+    },
+    "qwen35_4b_public.json": {
+        "profile_name": "Qwen 4B Public",
+        "display_name": "Assistant",
+        "description": "General public-facing structured reasoning profile.",
+        "system_prompt": (
+            "You are a precise reasoning assistant. Answer clearly, keep claims verifiable, "
+            "and prefer direct structured explanations over style."
+        ),
+        "generation": {
+            "temperature": 0.55,
+            "max_new_tokens": 1536,
+            "top_p": 0.9,
+            "top_k": 20,
+            "repetition_penalty": 1.0,
+        },
+    },
 }
 
 
@@ -66,13 +120,17 @@ def _copy_if_missing(target: Path, source: Path, fallback: str = "") -> None:
 
 
 def ensure_app_layout() -> None:
-    for path in (CONFIG_DIR, LOGS_DIR, BUILD_DIR, DIST_DIR):
+    for path in (CONFIG_DIR, LOGS_DIR, BUILD_DIR, DIST_DIR, MODEL_PROFILES_DIR):
         path.mkdir(parents=True, exist_ok=True)
     _copy_if_missing(SYSTEM_PROMPT_A_PATH, SYSTEM_PROMPT_A_EXAMPLE_PATH)
     _copy_if_missing(SYSTEM_PROMPT_B_PATH, SYSTEM_PROMPT_B_EXAMPLE_PATH)
     if not SESSION_STATE_PATH.exists():
         seed = _read_json_object(SESSION_STATE_EXAMPLE_PATH) or dict(SESSION_STATE_DEFAULTS)
         _write_json_object(SESSION_STATE_PATH, seed)
+    for filename, payload in DEFAULT_MODEL_PROFILES.items():
+        profile_path = MODEL_PROFILES_DIR / filename
+        if not profile_path.exists():
+            _write_json_object(profile_path, payload)
 
 
 def get_app_dir() -> Path:
@@ -108,6 +166,11 @@ def get_logs_dir() -> Path:
     ensure_app_layout()
     return LOGS_DIR
 
+
+def get_model_profiles_dir() -> Path:
+    ensure_app_layout()
+    return MODEL_PROFILES_DIR
+
 def get_session_state_path() -> Path:
     ensure_app_layout()
     return SESSION_STATE_PATH
@@ -119,7 +182,7 @@ def load_session_state() -> dict[str, Any]:
     data.update(_read_json_object(SESSION_STATE_PATH))
     data["turn_limit"] = int(data.get("turn_limit", SESSION_STATE_DEFAULTS["turn_limit"]))
     data["tools_enabled"] = bool(data.get("tools_enabled", SESSION_STATE_DEFAULTS["tools_enabled"]))
-    for key in ("name_a", "name_b", "model_a_path", "model_b_path"):
+    for key in ("name_a", "name_b", "model_a_path", "model_b_path", "profile_a_path", "profile_b_path"):
         data[key] = str(data.get(key, SESSION_STATE_DEFAULTS.get(key, ""))).strip()
     return data
 
@@ -164,3 +227,31 @@ def save_system_prompt_text(side: str, text: str) -> None:
     path = get_system_prompt_path(side)
     content = (text or "").rstrip()
     path.write_text((content + "\n") if content else "", encoding="utf-8")
+
+
+def load_model_profile(path: Path) -> dict[str, Any]:
+    ensure_app_layout()
+    raw = _read_json_object(path)
+    profile: dict[str, Any] = {
+        "profile_name": str(raw.get("profile_name") or path.stem).strip() or path.stem,
+        "display_name": str(raw.get("display_name") or "").strip(),
+        "description": str(raw.get("description") or "").strip(),
+        "system_prompt": str(raw.get("system_prompt") or "").strip(),
+        "model_path": str(raw.get("model_path") or "").strip(),
+        "tools_enabled": raw.get("tools_enabled"),
+        "generation": {},
+    }
+    generation = raw.get("generation")
+    if isinstance(generation, dict):
+        merged = dict(RUNTIME_CONFIG_DEFAULTS)
+        merged.update(generation)
+        profile["generation"] = {
+            "temperature": float(merged.get("temperature", RUNTIME_CONFIG_DEFAULTS["temperature"])),
+            "max_new_tokens": int(merged.get("max_new_tokens", RUNTIME_CONFIG_DEFAULTS["max_new_tokens"])),
+            "top_p": float(merged.get("top_p", RUNTIME_CONFIG_DEFAULTS["top_p"])),
+            "top_k": int(merged.get("top_k", RUNTIME_CONFIG_DEFAULTS["top_k"])),
+            "repetition_penalty": float(
+                merged.get("repetition_penalty", RUNTIME_CONFIG_DEFAULTS["repetition_penalty"])
+            ),
+        }
+    return profile
