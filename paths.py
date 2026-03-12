@@ -24,7 +24,7 @@ TOOL_BEHAVIOR_PRIMER_PATH = CONFIG_DIR / "tool_behavior_primer.txt"
 
 RUNTIME_CONFIG_DEFAULTS: dict[str, object] = {
     "temperature": 0.7,
-    "max_new_tokens": 32000,
+    "max_new_tokens": 8192,
     "top_p": 0.8,
     "top_k": 20,
     "repetition_penalty": 1.0,
@@ -38,7 +38,7 @@ SESSION_STATE_DEFAULTS: dict[str, object] = {
     "model_b_path": "",
     "profile_a_path": "",
     "profile_b_path": "",
-    "turn_limit": 12,
+    "turn_limit": 20,
     "tools_enabled": False,
 }
 
